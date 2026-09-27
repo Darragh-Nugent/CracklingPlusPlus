@@ -239,7 +239,7 @@ int main(int argc, char** argv)
 {
     auto startLoading = std::chrono::high_resolution_clock::now();
 
-    if (argc < 9) {
+    if (argc != 9) {
         fprintf(stderr, "Usage: %s [candidates] [query file] [plan] [idBits] [max distance] [score-threshold] [score-method] [output prefix]\n", argv[0]);
         exit(1);
     }
