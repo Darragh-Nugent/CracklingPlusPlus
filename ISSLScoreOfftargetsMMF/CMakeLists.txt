@@ -19,5 +19,6 @@ target_link_libraries(ISSLScoreOfftargetsMMF_AVX2 PRIVATE Boost::boost Boost::dy
 
 target_compile_options(ISSLScoreOfftargetsMMF_AVX2 PRIVATE
     -O3
-    -march=native
+    -mavx2
+    -mpopcnt
 )

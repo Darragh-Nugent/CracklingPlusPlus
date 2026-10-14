@@ -1,65 +1,88 @@
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <fstream>
+#include <iomanip>
+#include <immintrin.h>
+#include <iostream>
+#include <limits>
+#include <set>
+#include <sstream>
+#include <stdexcept>
 #include "ISSLScoreOfftargetsMMF.hpp"
 
-using std::cout;
-using std::endl;
 using std::string;
 using std::vector;
-using std::pair;
-using std::unordered_map;
 using namespace boost::iostreams;
-using ScoreRecord = std::array<char,32>;
 
+constexpr size_t SEQUENCE_LENGTH = 20;
 
-// Char to binary encoding
-const vector<uint8_t> nucleotideIndex{ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,3 };
-// Binary to char encoding
-const vector<char> signatureIndex{ 'A', 'C', 'G', 'T' };
-
-constexpr size_t SCORE_BUFFER_RECORDS = 1000;
-
-// Scoring methods
+// The reference's scoring and early-stop semantics are retained. A threshold
+// of zero disables early stopping so complete scores can also be requested.
 otScoreMethod scoreMethod;
 bool calcCfd = false;
 bool calcMit = false;
+double maximum_sum;
 
+// Offsets refer to hydrated records, not to the original compressed index.
+// The Dispatcher has already selected the buckets. Guides refer to these
+// compact ranges by vector index; slice/bucket identities stay in Python.
 struct SelectedBucket {
     uint64_t compactOffsetBytes;
     uint64_t numCandidates;
 };
 
-uint64_t sequenceToSignature(const std::string& seq, uint64_t seqLen)
-{
+struct QueryResult {
+    double mit = 100.0;
+    double cfd = 100.0;
+    bool stoppedEarly = false;
+};
+
+uint64_t sequenceToSignature(const string& sequence) {
+    if (sequence.size() != SEQUENCE_LENGTH)
+        throw std::runtime_error("Each query must contain exactly 20 bases");
     uint64_t signature = 0;
-    for (uint64_t j = 0; j < seqLen; j++) {
-        signature |= static_cast<uint64_t>(nucleotideIndex[seq[j]]) << (j * 2);
+    for (size_t position = 0; position < SEQUENCE_LENGTH; ++position) {
+        unsigned base;
+        switch (sequence[position]) {
+            case 'A': base = 0; break;
+            case 'C': base = 1; break;
+            case 'G': base = 2; break;
+            case 'T': base = 3; break;
+            default: throw std::runtime_error("Queries must contain only A/C/G/T");
+        }
+        signature |= uint64_t(base) << (position * 2);
     }
     return signature;
 }
 
-string signatureToSequence(uint64_t sig, uint64_t seqLen)
-{
-    string sequence = string(seqLen, ' ');
-    for (uint64_t j = 0; j < seqLen; j++) {
-        sequence[j] = signatureIndex[(sig >> (j * 2)) & 0x3];
-    }
-    return sequence;
-}
-
-static uint64_t readLittleEndian(const uint8_t *data, unsigned bytes) {
+static uint64_t readLittleEndian(const uint8_t* data, unsigned bytes) {
     uint64_t value = 0;
     for (unsigned i = 0; i < bytes; ++i)
         value |= uint64_t(data[i]) << (8 * i);
     return value;
 }
 
-static uint64_t readPlanNumber(std::istream &input) {
-    uint64_t value = 0;
-    if (!(input >> value)) throw std::runtime_error("Truncated shard plan");
+static uint64_t parseUnsigned(const string& token, const char* description) {
+    if (token.empty() || token.find_first_not_of("0123456789") != string::npos)
+        throw std::runtime_error(string("Invalid ") + description);
+    size_t used = 0;
+    const uint64_t value = std::stoull(token, &used);
+    if (used != token.size())
+        throw std::runtime_error(string("Invalid ") + description);
     return value;
 }
 
-void accumulate_scores(double& totScoreMit, double& totScoreCfd, uint64_t mismatches, uint64_t dist, uint64_t occurrences, uint64_t searchSignature, uint64_t offTargetSignature) {
+static uint64_t readPlanNumber(std::istream& input) {
+    string token;
+    if (!(input >> token)) throw std::runtime_error("Truncated selected-bucket plan");
+    return parseUnsigned(token, "selected-bucket plan number");
+}
+
+void accumulate_scores(double& totScoreMit, double& totScoreCfd, bool& checkNextOfftargets, uint64_t mismatches, uint64_t dist, uint64_t occurrences, uint64_t searchSignature, uint64_t offTargetSignature) {
     if (dist >= 0 && dist <= 4) {
         // Begin calculating MIT score
         if (calcMit) {
@@ -133,447 +156,290 @@ void accumulate_scores(double& totScoreMit, double& totScoreCfd, uint64_t mismat
             totScoreCfd += cfdScore * (double)occurrences;
         }
 
-    }
-}
-
-static void storeResultWord(
-    char *destination, uint64_t value, unsigned bytes) {
-    for (unsigned i = 0; i < bytes; ++i) {
-        const unsigned char byte =
-            static_cast<unsigned char>(value >> (8 * i));
-        std::memcpy(destination + i, &byte, 1);
-    }
-}
-
-static void storeResultDouble(char *destination, double value) {
-    static_assert(sizeof(double) == 8 &&
-                  std::numeric_limits<double>::is_iec559,
-                  "Score output requires IEEE-754 binary64");
-    uint64_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    storeResultWord(destination, bits, 8);
-}
-
-static ScoreRecord makeScoreRecord(
-    uint64_t querySignature, uint64_t globalId,
-    double mitContribution, double cfdContribution, unsigned idBits) {
-    if (idBits != 32 && idBits != 64)
-        throw std::runtime_error("Unsupported global ID width");
-    if (idBits == 32 && globalId > std::numeric_limits<uint32_t>::max())
-        throw std::runtime_error("Global ID exceeds selected output width");
-    ScoreRecord record{};
-    storeResultWord(record.data(), querySignature, 8);
-    storeResultWord(record.data() + 8, globalId, idBits / 8);
-    storeResultDouble(record.data() + 16, mitContribution);
-    storeResultDouble(record.data() + 24, cfdContribution);
-    return record;
-}
-
-static void flushScoreRecords(
-    std::ofstream &output, std::vector<ScoreRecord> &buffer) {
-    if (buffer.empty()) return;
-    static_assert(sizeof(ScoreRecord) == 32, "Unexpected result padding");
-    output.write(reinterpret_cast<const char *>(buffer.data()),
-                 static_cast<std::streamsize>(buffer.size() * 32));
-    if (!output)
-        throw std::runtime_error("Failed writing Mapper results");
-    buffer.clear();
-}
-
-static void emitContribution(
-    std::ofstream &output, std::vector<ScoreRecord> &buffer,
-    unsigned idBits, uint64_t searchSignature, uint64_t globalId,
-    uint64_t offTargetSignature, uint64_t occurrences,
-    uint64_t mismatches, uint64_t dist) {
-    if (dist > 4) return;
-    double mitContribution = 0.0, cfdContribution = 0.0;
-    accumulate_scores(mitContribution, cfdContribution,
-        mismatches, dist, occurrences, searchSignature, offTargetSignature);
-    buffer.push_back(makeScoreRecord(
-        searchSignature, globalId, mitContribution, cfdContribution, idBits));
-    if (buffer.size() >= SCORE_BUFFER_RECORDS)
-        flushScoreRecords(output, buffer);
-}
-
-bool seenOfftargetAlready(uint64_t* offtargetTogglesTail, uint64_t signatureId) {
-    /** Prevent assessing the same off-target for multiple slices */
-    uint64_t seen = 0;
-    uint64_t* ptrOfftargetFlag = (offtargetTogglesTail - (signatureId / 64));
-    seen = (*ptrOfftargetFlag >> (signatureId % 64)) & 1ULL;
-
-    if (!seen) {
-        /** Mark the current off-target as seen for this slice **/
-        *ptrOfftargetFlag |= (1ULL << (signatureId % 64));
-    }
-
-    return seen;
-}
-
-uint64_t LEB128Decode(const uint8_t *ptr, uint32_t &bytesUsed)
-{
-    uint64_t result = 0;
-    int shift = 0;
-    uint8_t byte = 0;
-    bytesUsed = 0;
-
-    do
-    {
-        byte = ptr[bytesUsed];
-        result |= static_cast<uint64_t>(byte & 0x7F) << shift;
-        shift += 7;
-        bytesUsed++;
-    } while (byte & 0x80);
-
-    return result;
-}
-
-uint64_t read40BitValue(const uint8_t *p)
-{
-    uint64_t v = 0;
-    for (int b = 0; b < 5; b++)
-        v |= static_cast<uint64_t>(p[b]) << (b * 8);
-    return v;
-}
-
-int main(int argc, char** argv)
-{
-    auto startLoading = std::chrono::high_resolution_clock::now();
-
-    if (argc != 9) {
-        fprintf(stderr, "Usage: %s [candidates] [query file] [plan] [idBits] [max distance] [score-threshold] [score-method] [output prefix]\n", argv[0]);
-        exit(1);
-    }
-
-    const string candidatePath = argv[1];
-    const string queryPath = argv[2];
-    const string planPath = argv[3];
-    const uint64_t parsedBits = std::stoull(argv[4]);
-    const unsigned idBits = (unsigned)(parsedBits);
-    size_t thresholdEnd = 0;
-
-    int maxDist = atoi(argv[5]);
-    double threshold = atof(argv[6]);
-    const string method = argv[7];
-
-    // No early exiting so 'and', 'or' and 'avg' have the same scoring behaviour: to calculate both mit and cfd
-    if (method != "and" && method != "or" && method != "avg" &&
-    method != "mit" && method != "cfd")
-    throw std::runtime_error("Invalid scoring method");
-    calcMit = method != "cfd";
-    calcCfd = method != "mit";
-
-    const string prefixID = argv[8];
-    const uint64_t recordBytes = 12 + idBits / 8;
-
-    const auto fileBytes = std::filesystem::file_size(candidatePath);
-    if (fileBytes > std::numeric_limits<size_t>::max() || fileBytes % recordBytes)
-        throw std::runtime_error("Invalid candidate file size");
-
-    const uint64_t candidateFileSize = static_cast<uint64_t>(fileBytes);
-    mapped_file_source candidateMapping;
-    const uint8_t *candidates = nullptr;
-
-    if (candidateFileSize != 0)
-    {
-        candidateMapping.open(candidatePath);
-        if (!candidateMapping.is_open() || candidateMapping.size() != fileBytes)
-            throw std::runtime_error("Cannot map complete candidate file");
-        candidates = reinterpret_cast<const uint8_t *>(candidateMapping.data());           
-    }
-
-    auto endLoading = std::chrono::high_resolution_clock::now();
-    auto startProcessing = std::chrono::high_resolution_clock::now();
-
-    //TODO: rewrite
-    /** Load query file (candidate guides)
-     *      and prepare memory for calculated global scores
-     */
-    constexpr size_t seqLength = 20;
-    constexpr size_t seqLineLength = seqLength + 1;
-    std::filesystem::path queryFile(queryPath);
-    size_t fileSize = std::filesystem::file_size(queryFile);
-    if (fileSize % seqLineLength != 0) {
-        fprintf(stderr, "Error: query file is not a multiple of the expected line length (%zu)\n", seqLineLength);
-        fprintf(stderr, "The sequence length may be incorrect; alternatively, the line endings\n");
-        fprintf(stderr, "may be something other than LF, or there may be junk at the end of the file.\n");
-        exit(1);
-    }
-    size_t queryCount = fileSize / seqLineLength;
-    FILE* fp = fopen(queryPath.c_str(), "rb");
-    vector<char> queryDataSet(fileSize);
-    vector<uint64_t> querySignatures(queryCount);
-    vector<double> querySignatureMitScores(queryCount);
-    vector<double> querySignatureCfdScores(queryCount);
-
-    if (fread(queryDataSet.data(), fileSize, 1, fp) < 1) {
-        fprintf(stderr, "Failed to read in query file.\n");
-        exit(1);
-    }
-    fclose(fp);
-
-    /** Binary encode query sequences */
-    #pragma omp parallel
-    {
-    #pragma omp for
-        for (int i = 0; i < queryCount; i++) {
-            char* ptr = &queryDataSet[i * seqLineLength];
-            uint64_t signature = sequenceToSignature(ptr, 20);
-            querySignatures[i] = signature;
+        /** Stop calculating global score early if possible */
+        if (scoreMethod == otScoreMethod::mitAndCfd) {
+            if (totScoreMit > maximum_sum && totScoreCfd > maximum_sum) {
+                checkNextOfftargets = false;
+                return;
+            }
+        }
+        if (scoreMethod == otScoreMethod::mitOrCfd) {
+            if (totScoreMit > maximum_sum || totScoreCfd > maximum_sum) {
+                checkNextOfftargets = false;
+                return;
+            }
+        }
+        if (scoreMethod == otScoreMethod::avgMitCfd) {
+            if (((totScoreMit + totScoreCfd) / 2.0) > maximum_sum) {
+                checkNextOfftargets = false;
+                return;
+            }
+        }
+        if (scoreMethod == otScoreMethod::mit) {
+            if (totScoreMit > maximum_sum) {
+                checkNextOfftargets = false;
+                return;
+            }
+        }
+        if (scoreMethod == otScoreMethod::cfd) {
+            if (totScoreCfd > maximum_sum) {
+                checkNextOfftargets = false;
+                return;
+            }
         }
     }
+}
 
-    /*
-    Shard Plan is structured as whitespace separated unsigned integers.
-        shardId sliceId bucketCount
-        bucketId compactOffsetBytes candidateCount  // repeated for each bucket
-        query count
-        queryBucketId                               // repeated for each query-bucket tuple
 
-        The bucket rows describe the compacted ranges in candidates.bin:
-            compactOffsetBytes is the byte offset of the bucket's first record
-            candidateCount is the number of records in the range for the compactOffsetBytes.
-        
-        The final queryBucketId list maps each query sequence to one of the listed buckets, with 
-        its order matching the query.txt file given to ensure queryBucketIds[searchIdx] selects
-        the correct candidate range while scoring querySignatures[searchIdx]
-    */
+static vector<vector<SelectedBucket>> readSelectedBuckets(
+    const string& planPath, size_t queryCount, uint64_t candidateFileSize,
+    uint64_t recordBytes) {
+    // Whitespace-separated plan, with no shard worker identity or key lookup:
+    //   bucketCount
+    //   compactOffsetBytes candidateCount  [bucketCount rows]
+    //   queryCount
+    //   selectedBucketCount bucketIndex...  [one row per query]
+    // Python validates one selected bucket per index slice. The indexes here
+    // preserve that slice traversal order. Empty selected buckets have zero
+    // records. Bucket ranges cover candidates.bin exactly.
+    std::ifstream plan(planPath);
+    if (!plan) throw std::runtime_error("Cannot open selected-bucket plan");
+    const uint64_t bucketCount = readPlanNumber(plan);
+    if (queryCount != 0 && bucketCount == 0)
+        throw std::runtime_error("Queries require selected bucket ranges");
 
-    std::ifstream shardRead(planPath);
-    if (!shardRead) 
-        throw std::runtime_error("Cannot open shard plan");
-
-    const uint64_t shardId = readPlanNumber(shardRead);
-    const uint64_t sliceId = readPlanNumber(shardRead);
-
-    if (shardId != sliceId)
-        throw std::runtime_error("Shard/slice identity mismatch");
-
-    const uint64_t bucketCount = readPlanNumber(shardRead);
-    std::unordered_map<uint64_t, SelectedBucket> selectedBuckets;
+    vector<SelectedBucket> selectedBuckets;
     uint64_t expectedOffset = 0;
-
-    // Read selected bucket rows into a lookup so each query can find its 
-    // candidate range in candidates.bin by bucketId.
-    // bucket Id -> offset, numCandidates
     for (uint64_t i = 0; i < bucketCount; ++i) {
-        const uint64_t bucketId = readPlanNumber(shardRead);
-        const uint64_t offset = readPlanNumber(shardRead);
-        const uint64_t count = readPlanNumber(shardRead);
-
+        const uint64_t offset = readPlanNumber(plan);
+        const uint64_t count = readPlanNumber(plan);
         if (offset != expectedOffset || offset > candidateFileSize ||
             count > (candidateFileSize - offset) / recordBytes)
             throw std::runtime_error("Invalid candidate bucket range");
-
-        if (!selectedBuckets.emplace(bucketId, SelectedBucket{offset, count}).second)
-            throw std::runtime_error("Duplicate bucket in plan");
-
+        selectedBuckets.push_back(SelectedBucket{offset, count});
         expectedOffset += count * recordBytes;
     }
     if (expectedOffset != candidateFileSize)
-    throw std::runtime_error("Plan does not cover candidate file");
-
-    if (readPlanNumber(shardRead) != queryCount)
+        throw std::runtime_error("Plan does not cover candidate file");
+    if (readPlanNumber(plan) != queryCount)
         throw std::runtime_error("Plan/query count mismatch");
 
-    vector<uint64_t> queryBucketIds(queryCount);
-    for (size_t queryIdx = 0; queryIdx < queryCount; ++queryIdx) {
-        queryBucketIds[queryIdx] = readPlanNumber(shardRead);
-        if (selectedBuckets.find(queryBucketIds[queryIdx]) == selectedBuckets.end())
-            throw std::runtime_error("Query references a bucket absent from plan");
+    vector<vector<SelectedBucket>> queryBuckets(queryCount);
+    for (size_t query = 0; query < queryCount; ++query) {
+        const uint64_t count = readPlanNumber(plan);
+        if (count == 0 || count > selectedBuckets.size())
+            throw std::runtime_error("Invalid query bucket count");
+        std::set<uint64_t> queryIndexes;
+        for (uint64_t bucket = 0; bucket < count; ++bucket) {
+            const uint64_t index = readPlanNumber(plan);
+            if (index >= selectedBuckets.size())
+                throw std::runtime_error("Query references an absent bucket range");
+            if (!queryIndexes.insert(index).second)
+                throw std::runtime_error("Query selects the same bucket range twice");
+            queryBuckets[query].push_back(selectedBuckets[index]);
+        }
     }
-    shardRead >> std::ws;
-    if (shardRead.bad() || shardRead.peek() != std::char_traits<char>::eof())
+    plan >> std::ws;
+    if (plan.bad() || plan.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("Unexpected trailing plan data");
-    shardRead.close();
+    return queryBuckets;
+}
 
-    // One temporary file and one bounded buffer per actual OpenMP worker.
-    int workerCount = 0;
-    vector<string> workerFiles(omp_get_max_threads());
-    vector<std::exception_ptr> workerErrors(workerFiles.size());
+static void readCandidate(const uint8_t*& candidate, unsigned idBits,
+                          uint64_t& signature, uint64_t& globalId,
+                          uint64_t& occurrences) {
+    signature = readLittleEndian(candidate, 8);
+    candidate += 8;
+    globalId = readLittleEndian(candidate, idBits / 8);
+    candidate += idBits / 8;
+    occurrences = readLittleEndian(candidate, 4);
+    candidate += 4;
+    if (signature >> (SEQUENCE_LENGTH * 2))
+        throw std::runtime_error("Candidate signature exceeds 20 bases");
+}
 
-    /** Begin scoring */
-    /** Begin scoring */
+using SeenOfftargets = phmap::flat_hash_map<uint64_t, std::pair<uint64_t, uint64_t>>;
+
+static bool seenOfftargetAlready(SeenOfftargets& seen, uint64_t globalId,
+                                uint64_t signature, uint64_t occurrences) {
+    const auto inserted = seen.emplace(globalId, std::make_pair(signature, occurrences));
+    if (inserted.second) return false;
+    if (inserted.first->second.first != signature ||
+        inserted.first->second.second != occurrences)
+        throw std::runtime_error("Conflicting hydrated records for one global off-target ID");
+    return true;
+}
+
+static int runMapper(int argc, char** argv) {
+    if (argc != 8) {
+        std::fprintf(stderr,
+            "Usage: %s [candidates] [query file] [selected-bucket plan] "
+            "[idBits] [max distance: 0..4] [score-threshold: 0..100] "
+            "[score-method]\n", argv[0]);
+        return 1;
+    }
+    const string candidatePath = argv[1];
+    const string queryPath = argv[2];
+    const string planPath = argv[3];
+    const uint64_t parsedBits = parseUnsigned(argv[4], "global ID width");
+    if (parsedBits != 32 && parsedBits != 64)
+        throw std::runtime_error("Global ID width must be 32 or 64");
+    const unsigned idBits = static_cast<unsigned>(parsedBits);
+    const uint64_t maxDist = parseUnsigned(argv[5], "maximum distance");
+    if (maxDist > 4)
+        throw std::runtime_error("Maximum distance must be between zero and four");
+    size_t thresholdEnd = 0;
+    const double threshold = std::stod(argv[6], &thresholdEnd);
+    if (thresholdEnd != string(argv[6]).size() || !std::isfinite(threshold) ||
+        threshold < 0.0 || threshold > 100.0)
+        throw std::runtime_error("Score threshold must be between zero and 100");
+    maximum_sum = threshold == 0.0 ? std::numeric_limits<double>::infinity()
+                                  : (10000.0 - threshold * 100.0) / threshold;
+
+    const string method = argv[7];
+    if (method == "and") scoreMethod = otScoreMethod::mitAndCfd;
+    else if (method == "or") scoreMethod = otScoreMethod::mitOrCfd;
+    else if (method == "avg") scoreMethod = otScoreMethod::avgMitCfd;
+    else if (method == "mit") scoreMethod = otScoreMethod::mit;
+    else if (method == "cfd") scoreMethod = otScoreMethod::cfd;
+    else throw std::runtime_error("Scoring method must be and, or, avg, mit, or cfd");
+    calcMit = method != "cfd";
+    calcCfd = method != "mit";
+
+    const uint64_t recordBytes = 12 + idBits / 8;
+    const auto fileBytes = std::filesystem::file_size(candidatePath);
+    if (fileBytes > std::numeric_limits<size_t>::max() || fileBytes % recordBytes)
+        throw std::runtime_error("Invalid hydrated candidate file size");
+    const uint64_t candidateFileSize = static_cast<uint64_t>(fileBytes);
+    mapped_file_source candidateMapping;
+    const uint8_t* candidates = nullptr;
+    if (candidateFileSize != 0) {
+        candidateMapping.open(candidatePath);
+        if (!candidateMapping.is_open() || candidateMapping.size() != fileBytes)
+            throw std::runtime_error("Cannot map complete candidate file");
+        candidates = reinterpret_cast<const uint8_t*>(candidateMapping.data());
+    }
+
+    std::ifstream queryInput(queryPath);
+    if (!queryInput) throw std::runtime_error("Cannot open query file");
+    vector<string> querySequences;
+    vector<uint64_t> querySignatures;
+    string sequence;
+    while (std::getline(queryInput, sequence)) {
+        if (!sequence.empty() && sequence.back() == '\r') sequence.pop_back();
+        querySignatures.push_back(sequenceToSignature(sequence));
+        querySequences.push_back(sequence);
+    }
+    if (queryInput.bad()) throw std::runtime_error("Failed reading query file");
+    if (querySignatures.size() > static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+        throw std::runtime_error("Too many queries for the parallel loop");
+    const size_t queryCount = querySignatures.size();
+    const auto queryBuckets = readSelectedBuckets(
+        planPath, queryCount, candidateFileSize, recordBytes);
+    vector<QueryResult> results(queryCount);
+    vector<std::exception_ptr> queryErrors(queryCount);
+
+    // Respect the existing OpenMP/environment configuration. The deduplication
+    // set is per worker, cleared between guides, and contains selected IDs only:
+    // no whole-genome-sized bitset and no cross-worker threshold updates.
     #pragma omp parallel
     {
-        const int tid = omp_get_thread_num();
-
-        #pragma omp single
-        workerCount = omp_get_num_threads();
-
-        std::ofstream threadOut;
-        vector<ScoreRecord> writeBuffer;
-        try {
-            workerFiles[tid] = "mapper_" + prefixID + "_thread_" +
-                            std::to_string(tid) + ".bin";
-            threadOut.open(workerFiles[tid], std::ios::binary | std::ios::trunc);
-            if (!threadOut)
-                throw std::runtime_error("Cannot open Mapper worker output");
-            writeBuffer.reserve(SCORE_BUFFER_RECORDS);
-        } catch (...) {
-            workerErrors[tid] = std::current_exception();
-        }
-
-        /** For each candidate guide */
-        // TODO: update to openMP > v2 (Use clang compiler)
+        SeenOfftargets seenOfftargets;
         #pragma omp for
-        for (int searchIdx = 0; searchIdx < querySignatures.size(); searchIdx++) {
-            if (workerErrors[tid]) continue;
+        for (std::ptrdiff_t searchIdx = 0;
+             searchIdx < static_cast<std::ptrdiff_t>(queryCount); ++searchIdx) {
             try {
-                auto searchSignature = querySignatures[searchIdx];
-                __m256i searchSignatureVec = _mm256_set1_epi64x((int64_t)searchSignature);
-
-                const auto &plan = selectedBuckets.at(queryBucketIds[searchIdx]);
-                const uint64_t signaturesInSlice = plan.numCandidates;
-                if (signaturesInSlice == 0) continue;
-                const uint8_t *candidate = candidates + plan.compactOffsetBytes;
-                alignas(32) uint64_t sigBuf[4], idBuf[4], occBuf[4];
-
-                /** For each off-target signature in slice */
-                size_t j = 0;
-                for (; signaturesInSlice - j >= 4; j +=4) {
-                    __m256i offTargetsVec;
-                    __m256i signatureIdVec;
-                    __m256i occurencesVec;
-
-                    for (int lane = 0; lane < 4; lane++)
-                    {
-                        sigBuf[lane] = readLittleEndian(candidate, 8);
-                        candidate += 8;
-                        idBuf[lane] = readLittleEndian(candidate, idBits / 8);
-                        candidate += idBits / 8;
-                        occBuf[lane] = readLittleEndian(candidate, 4);
-                        candidate += 4;
+                seenOfftargets.clear();
+                const uint64_t searchSignature = querySignatures[searchIdx];
+                const __m256i searchSignatureVec =
+                    _mm256_set1_epi64x(static_cast<int64_t>(searchSignature));
+                double totScoreMit = 0.0, totScoreCfd = 0.0;
+                bool checkNextOfftargets = true;
+                for (const SelectedBucket& bucket : queryBuckets[searchIdx]) {
+                    if (!checkNextOfftargets) break;
+                    if (bucket.numCandidates == 0) continue;
+                    const uint8_t* candidate = candidates + bucket.compactOffsetBytes;
+                    alignas(32) uint64_t sigBuf[4], idBuf[4], occBuf[4];
+                    uint64_t j = 0;
+                    for (; bucket.numCandidates - j >= 4 && checkNextOfftargets; j += 4) {
+                        for (int lane = 0; lane < 4; ++lane)
+                            readCandidate(candidate, idBits, sigBuf[lane],
+                                          idBuf[lane], occBuf[lane]);
+                        const __m256i offTargetsVec =
+                            _mm256_load_si256(reinterpret_cast<const __m256i*>(sigBuf));
+                        const __m256i xored = _mm256_xor_si256(searchSignatureVec, offTargetsVec);
+                        const __m256i evenBits = _mm256_and_si256(
+                            xored, _mm256_set1_epi64x(0xAAAAAAAAAAAAAAAAULL));
+                        const __m256i oddBits = _mm256_and_si256(
+                            xored, _mm256_set1_epi64x(0x5555555555555555ULL));
+                        const __m256i mismatchVec =
+                            _mm256_or_si256(_mm256_srli_epi64(evenBits, 1), oddBits);
+                        alignas(32) uint64_t mismatches[4];
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(mismatches), mismatchVec);
+                        for (int lane = 0; lane < 4; ++lane) {
+                            const uint64_t dist = popcount64(mismatches[lane]);
+                            if (dist > maxDist || seenOfftargetAlready(
+                                    seenOfftargets, idBuf[lane], sigBuf[lane], occBuf[lane]))
+                                continue;
+                            accumulate_scores(totScoreMit, totScoreCfd, checkNextOfftargets,
+                                mismatches[lane], dist, occBuf[lane], searchSignature, sigBuf[lane]);
+                            if (!checkNextOfftargets) break;
+                        }
                     }
-
-                    offTargetsVec = _mm256_load_si256((__m256i*)sigBuf);
-                    signatureIdVec = _mm256_load_si256((__m256i*)idBuf);
-                    occurencesVec  = _mm256_load_si256((__m256i*)occBuf);
-
-                    __m256i xoredSignaturesVec = _mm256_xor_si256(searchSignatureVec, offTargetsVec);
-                    __m256i evenBitsVec = _mm256_and_si256(xoredSignaturesVec, _mm256_set1_epi64x(0xAAAAAAAAAAAAAAAAULL));
-                    __m256i oddBitsVec = _mm256_and_si256(xoredSignaturesVec, _mm256_set1_epi64x(0x5555555555555555ULL));
-                    __m256i mismatchesVec = _mm256_or_si256(_mm256_srli_epi64(evenBitsVec, 1), oddBitsVec);
-
-                    alignas(32) uint64_t mismatchesArr[4];
-                    alignas(32) uint64_t signatureIdArr[4];
-                    alignas(32) uint64_t occurencesArr[4];
-
-                    _mm256_store_si256((__m256i *)mismatchesArr, mismatchesVec);
-                    _mm256_store_si256((__m256i *)signatureIdArr, signatureIdVec);
-                    _mm256_store_si256((__m256i *)occurencesArr, occurencesVec);
-
-                    uint64_t distArr[4];
-                    for (int lane = 0; lane < 4; lane++)
-                    {
-                        distArr[lane] = popcount64(mismatchesArr[lane]);
-                    }
-
-                    for (int lane = 0; lane < 4; lane++) {
-                        uint64_t dist = distArr[lane];
-                        uint64_t mismatches = mismatchesArr[lane];
-
-                        uint64_t offTargetSignature;
-                        uint64_t signatureId;
-                        uint32_t occurrences;
-
-                        offTargetSignature = sigBuf[lane];
-                        signatureId = idBuf[lane];
-                        occurrences = (uint32_t)occBuf[lane];
-
-                        emitContribution(threadOut, writeBuffer, idBits, searchSignature, signatureId, offTargetSignature, occurrences, mismatches, dist);
+                    // Scalar tail also uses the same per-guide deduplication
+                    // set and threshold state as every other selected slice.
+                    for (; j < bucket.numCandidates && checkNextOfftargets; ++j) {
+                        uint64_t offTargetSignature, globalId, occurrences;
+                        readCandidate(candidate, idBits, offTargetSignature, globalId, occurrences);
+                        const uint64_t xored = searchSignature ^ offTargetSignature;
+                        const uint64_t mismatches =
+                            ((xored & 0xAAAAAAAAAAAAAAAAULL) >> 1) |
+                            (xored & 0x5555555555555555ULL);
+                        const uint64_t dist = popcount64(mismatches);
+                        if (dist > maxDist || seenOfftargetAlready(
+                                seenOfftargets, globalId, offTargetSignature, occurrences))
+                            continue;
+                        accumulate_scores(totScoreMit, totScoreCfd, checkNextOfftargets,
+                            mismatches, dist, occurrences, searchSignature, offTargetSignature);
                     }
                 }
-                // Clean-up loop
-                for (; j < signaturesInSlice; j++) {
-                    uint64_t offTargetSignature = readLittleEndian(candidate, 8);
-                    candidate += 8;
-                    uint64_t signatureId = readLittleEndian(candidate, idBits / 8);
-                    candidate += idBits / 8;
-                    uint32_t occurrences = (uint32_t)readLittleEndian(candidate, 4);
-                    candidate += 4;
-
-                    uint64_t xoredSignatures = searchSignature ^ offTargetSignature;
-                    uint64_t evenBits = xoredSignatures & 0xAAAAAAAAAAAAAAAAULL;
-                    uint64_t oddBits = xoredSignatures & 0x5555555555555555ULL;
-                    uint64_t mismatches = (evenBits >> 1) | oddBits;
-                    uint64_t dist = popcount64(mismatches);
-
-                    emitContribution(threadOut, writeBuffer, idBits, searchSignature, signatureId, offTargetSignature, occurrences, mismatches, dist);
-                }
-            }catch(...)
-            {
-                workerErrors[tid] = std::current_exception();
+                results[searchIdx] = QueryResult{
+                    10000.0 / (100.0 + totScoreMit),
+                    10000.0 / (100.0 + totScoreCfd), !checkNextOfftargets};
+            } catch (...) {
+                queryErrors[searchIdx] = std::current_exception();
             }
         }
-        try{
-            if (!workerErrors[tid])
-                flushScoreRecords(threadOut, writeBuffer);
-            if (threadOut.is_open()){
-                threadOut.close();
-                if (!threadOut)
-                    throw std::runtime_error("Failed closing Mapper worker output");
-            }
-
-        } catch (...) {
-            if (!workerErrors[tid]) workerErrors[tid] = std::current_exception();
-        }
-    } // All worker streams are closed
-
-    for (int tid = 0; tid < workerCount; ++tid) {
-        if (workerErrors[tid]) std::rethrow_exception(workerErrors[tid]);
     }
+    for (const auto& error : queryErrors)
+        if (error) std::rethrow_exception(error);
 
-    // Merge only the files belonging to this invocation's actual worker team.
-    const string shardFILEOUT = prefixID + "_shard_" + std::to_string(shardId) + ".bin";
-    std::ofstream shardOut(shardFILEOUT, std::ios::binary | std::ios::trunc);
-
-    if (!shardOut) throw std::runtime_error("Cannot open final shard output");
-
-    std::array<char, 64 * 1024> copyBuffer;
-
-    for (int tid = 0; tid < workerCount; ++tid) {
-        std::ifstream in(workerFiles[tid], std::ios::binary);
-
-        if (!in) throw std::runtime_error("Cannot open Mapper worker file for merge");
-
-        for (;;) {
-            in.read(copyBuffer.data(), static_cast<std::streamsize>(copyBuffer.size()));
-            const std::streamsize copied = in.gcount();
-            if (copied > 0) {
-                shardOut.write(copyBuffer.data(), copied);
-                if (!shardOut) throw std::runtime_error("Failed writing merged shard");
-            }
-            if (in.bad()) throw std::runtime_error("Failed reading Mapper worker file");
-            if (in.eof()) break; // Empty worker files are valid.
-            if (in.fail()) throw std::runtime_error("Failed reading Mapper worker file");
-        }
-
-        in.clear(); // Clear the normal EOF state before checking close.
-        in.close();
-
-        if (!in) throw std::runtime_error("Failed closing merged worker input");
-        if (std::remove(workerFiles[tid].c_str()) != 0)
-            throw std::runtime_error("Failed removing merged worker file");
+    // One completed batch output, in query order. Rows match the reference:
+    // sequence<TAB>MIT<TAB>CFD; disabled methods use -1. Early-stopped scores
+    // describe the stopping point, not complete below-threshold scores.
+    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
+    size_t stoppedQueries = 0;
+    for (size_t i = 0; i < queryCount; ++i) {
+        std::cout << querySequences[i] << '\t';
+        if (calcMit) std::cout << results[i].mit;
+        else std::cout << "-1";
+        std::cout << '\t';
+        if (calcCfd) std::cout << results[i].cfd;
+        else std::cout << "-1";
+        std::cout << '\n';
+        stoppedQueries += results[i].stoppedEarly;
     }
-    shardOut.close();
-    if (!shardOut) throw std::runtime_error("Failed closing final shard output");
+    if (!std::cout) throw std::runtime_error("Failed writing scores to stdout");
+    std::cerr << "Scored " << queryCount << " guides; early-stopped "
+              << stoppedQueries << '\n';
     return 0;
+}
 
-
-    /** Print global scores to stdout */
-    for (size_t searchIdx = 0; searchIdx < querySignatures.size(); searchIdx++) {
-        auto querySequence = signatureToSequence(querySignatures[searchIdx], 20);
-        printf("%s\t", querySequence.c_str());
-        if (calcMit)
-            printf("%f\t", querySignatureMitScores[searchIdx]);
-        else
-            printf("-1\t");
-
-        if (calcCfd)
-            printf("%f\n", querySignatureCfdScores[searchIdx]);
-        else
-            printf("-1\n");
-
+int main(int argc, char** argv) {
+    try {
+        return runMapper(argc, argv);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "ERROR: %s\n", error.what());
+        return 1;
     }
-
 }
