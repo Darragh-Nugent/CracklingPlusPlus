@@ -299,7 +299,7 @@ void LEB128Encode(uint64_t value, vector<uint8_t>& buffer)
     } while (value != 0);
 }
 
-vector<uint8_t> deltaEncode(uint64_t value, vector<uint64_t> &prevValues, uint32_t sliceVal, vector<bool> &hasEntry)
+void deltaEncode(uint64_t value, vector<uint64_t> &prevValues, uint32_t sliceVal, vector<bool> &hasEntry, vector<uint8_t> &buffer)
 {
     uint64_t deltaSignatureId = hasEntry[sliceVal]
     ? value - prevValues[sliceVal]
@@ -308,19 +308,18 @@ vector<uint8_t> deltaEncode(uint64_t value, vector<uint64_t> &prevValues, uint32
     hasEntry[sliceVal] = true;
     prevValues[sliceVal] = value;
 
-    vector<uint8_t> buffer;
     LEB128Encode(deltaSignatureId, buffer);
-
-    return buffer;
 }
 
-vector<uint8_t> write40BitValue(uint64_t value) {
-    vector<uint8_t> buffer;
-    buffer.reserve(5);
-    for (int b = 0; b < 5; b++) {
-        buffer.push_back(static_cast<uint8_t>((value >> (b * 8)) & 0xFF));
+void write40BitValue(uint64_t value, std::ostream& out)
+{
+    uint8_t bytes[5];
+
+    for (int b = 0; b < 5; ++b) {
+        bytes[b] = static_cast<uint8_t>(value >> (b * 8));
     }
-    return buffer;
+
+    out.write(reinterpret_cast<const char*>(bytes), 5);
 }
 
 int main(int argc, char** argv)
@@ -469,8 +468,7 @@ int main(int argc, char** argv)
     for (uint64_t signatureId = 0; signatureId < seqSignaturesCount; signatureId++)
     {
         const uint64_t* signature = reinterpret_cast<const uint64_t*>(seqSignatures.data()) + signatureId;
-        vector<uint8_t> encoded40BitSignature = write40BitValue(*signature);
-        isslIndex.write(reinterpret_cast<char*>(encoded40BitSignature.data()), encoded40BitSignature.size());
+        write40BitValue(*signature, isslIndex);
     }
     std::cout << "Finished!" << std::endl;
 
@@ -521,6 +519,7 @@ int main(int argc, char** argv)
         vector<uint32_t> sliceListSizes(sliceListSize, 0);
         vector<uint64_t> prevSignatureIds(sliceListSize, 0);
         vector<bool> bucketHasSignatreID(sliceListSize, false);
+        
         for (uint64_t signatureId = 0; signatureId < seqSignaturesCount; signatureId++) {
             const uint64_t* signature = reinterpret_cast<const uint64_t*>(seqSignatures.data()) + signatureId;
             uint32_t sliceVal = 0ULL;
@@ -528,8 +527,9 @@ int main(int argc, char** argv)
             {
                 sliceVal |= ((*signature >> (sliceMasks[i][j] * 2)) & 3ULL) << (j * 2);
             }
-            vector<uint8_t> LEB128DeltaSignatureId = deltaEncode(static_cast<uint64_t>(signatureId), prevSignatureIds, sliceVal, bucketHasSignatreID);
-            sliceList[sliceVal].insert(sliceList[sliceVal].end(), LEB128DeltaSignatureId.begin(), LEB128DeltaSignatureId.end());
+
+            deltaEncode(signatureId, prevSignatureIds, sliceVal, bucketHasSignatreID, sliceList[sliceVal]);
+
             sliceListSizes[sliceVal]++;
         }
         std::cout << "\tFinished!" << std::endl;
